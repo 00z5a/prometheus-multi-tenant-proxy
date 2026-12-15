@@ -7,6 +7,8 @@ import (
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus-multi-tenant-proxy/api/v1alpha1"
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -232,6 +234,88 @@ func TestApplyMetricRelabelings_NoRules(t *testing.T) {
 	result := applyMetricRelabelings(metrics, nil)
 	if len(result) != 2 {
 		t.Errorf("expected all metrics preserved, got %d", len(result))
+	}
+}
+
+func TestApplyMetricRelabelings_InvalidRegexSkipsOnlyThatRule(t *testing.T) {
+	hook := logrustest.NewGlobal()
+	defer hook.Reset()
+	defer logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
+
+	metrics := []Metric{
+		makeMetric("container_cpu_usage_seconds_total", nil),
+		makeMetric("container_memory_usage_bytes", nil),
+		makeMetric("kube_pod_info", nil),
+	}
+	rules := []v1alpha1.MetricRelabelConfig{
+		{SourceLabels: []string{"__name__"}, Regex: "container_(", Action: "drop"},
+		{SourceLabels: []string{"__name__"}, Regex: "kube_(.*)", Action: "drop"},
+		{
+			SourceLabels: []string{"__name__"},
+			Regex:        "container_(.*)",
+			TargetLabel:  "kind",
+			Replacement:  "$1",
+		},
+	}
+	result := applyMetricRelabelings(metrics, rules)
+	if len(result) != 2 {
+		t.Fatalf("expected 2 metrics, got %d", len(result))
+	}
+	if got := string(result[0].Labels["kind"]); got != "cpu_usage_seconds_total" {
+		t.Errorf("kind: got %q, want %q", got, "cpu_usage_seconds_total")
+	}
+
+	// the invalid regex is reported once per call, not once per metric
+	warnings := 0
+	for _, e := range hook.AllEntries() {
+		if e.Level == logrus.WarnLevel {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Errorf("expected 1 warning for the invalid regex, got %d", warnings)
+	}
+}
+
+func TestApplyMetricRelabelings_LabelDropAndKeep(t *testing.T) {
+	metrics := []Metric{makeMetric("up", map[string]string{"pod": "a", "namespace": "ns", "job": "j"})}
+	rules := []v1alpha1.MetricRelabelConfig{
+		{Regex: "pod|job", Action: "labeldrop"},
+		{Regex: "name.*", Action: "labelkeep"},
+	}
+	result := applyMetricRelabelings(metrics, rules)
+	if len(result) != 1 {
+		t.Fatalf("expected 1 metric, got %d", len(result))
+	}
+	if len(result[0].Labels) != 1 || result[0].Labels["namespace"] != "ns" {
+		t.Errorf("unexpected labels: %v", result[0].Labels)
+	}
+}
+
+func BenchmarkApplyMetricRelabelings(b *testing.B) {
+	metrics := make([]Metric, 10000)
+	for i := range metrics {
+		metrics[i] = makeMetric(fmt.Sprintf("container_metric_%d", i), map[string]string{
+			"namespace": "ns-app",
+			"pod":       fmt.Sprintf("pod-%d", i%100),
+		})
+	}
+	rules := []v1alpha1.MetricRelabelConfig{
+		{SourceLabels: []string{"namespace"}, Regex: "ns-.*", Action: "keep"},
+		{
+			SourceLabels: []string{"__name__"},
+			Regex:        "container_(.*)",
+			TargetLabel:  "metrics_path",
+			Replacement:  "/metrics/cadvisor",
+			Action:       "replace",
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := applyMetricRelabelings(metrics, rules); len(got) != len(metrics) {
+			b.Fatalf("expected %d metrics, got %d", len(metrics), len(got))
+		}
 	}
 }
 

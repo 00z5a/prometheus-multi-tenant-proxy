@@ -312,6 +312,25 @@ func applyMetricRelabelings(metrics []Metric, rules []v1alpha1.MetricRelabelConf
 		return metrics
 	}
 
+	// Compile the rule regexes once instead of for every metric. A nil entry is a
+	// rule with an invalid regex, which is skipped.
+	compiled := make([]*regexp.Regexp, len(rules))
+	for i, rule := range rules {
+		regexStr := rule.Regex
+		if regexStr == "" {
+			regexStr = "(.*)"
+		}
+		re, err := regexp.Compile("^(?:" + regexStr + ")$")
+		if err != nil {
+			logrus.WithFields(logrus.Fields{
+				"regex": regexStr,
+				"error": err,
+			}).Warning("Invalid relabeling regex, skipping rule")
+			continue
+		}
+		compiled[i] = re
+	}
+
 	var result []Metric
 	for _, m := range metrics {
 		labels := make(map[string]string)
@@ -321,7 +340,12 @@ func applyMetricRelabelings(metrics []Metric, rules []v1alpha1.MetricRelabelConf
 		}
 
 		keep := true
-		for _, rule := range rules {
+		for ri, rule := range rules {
+			re := compiled[ri]
+			if re == nil {
+				continue
+			}
+
 			action := rule.Action
 			if action == "" {
 				action = "replace"
@@ -338,19 +362,6 @@ func applyMetricRelabelings(metrics []Metric, rules []v1alpha1.MetricRelabelConf
 				sourceValues = append(sourceValues, labels[sl])
 			}
 			concatenated := strings.Join(sourceValues, separator)
-
-			regexStr := rule.Regex
-			if regexStr == "" {
-				regexStr = "(.*)"
-			}
-			re, err := regexp.Compile("^(?:" + regexStr + ")$")
-			if err != nil {
-				logrus.WithFields(logrus.Fields{
-					"regex": regexStr,
-					"error": err,
-				}).Warning("Invalid relabeling regex, skipping rule")
-				continue
-			}
 
 			switch action {
 			case "replace":
